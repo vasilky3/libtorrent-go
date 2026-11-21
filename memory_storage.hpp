@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <iostream>
 
+#include <boost/bind.hpp>
 #include <boost/cstdint.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/dynamic_bitset.hpp>
 #include <boost/thread/mutex.hpp>
+#include <boost/thread/recursive_mutex.hpp>
 
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/bencode.hpp>
@@ -112,7 +114,9 @@ namespace libtorrent {
         struct memory_storage : storage_interface
         {
         private:
-                boost::mutex m_mutex;
+                // Recursive: read/write hold it across the copy, and the helpers
+                // they call lock it again. A plain mutex deadlocks on that.
+                boost::recursive_mutex m_mutex;
                 boost::mutex r_mutex;
         public:
                 Bitset reader_pieces;
@@ -134,7 +138,6 @@ namespace libtorrent {
                 file_storage const* m_files;
                 torrent_info const* m_info;
                 libtorrent::torrent_handle* m_handle;
-                libtorrent::torrent* t;
 
                 bool is_logging;
                 bool is_initialized;
@@ -196,7 +199,7 @@ namespace libtorrent {
                 void set_memory_size(boost::int64_t s) {
                         if (s <= capacity) return;
 
-                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                        boost::unique_lock<boost::recursive_mutex> scoped_lock(m_mutex);
 
                         capacity = s;
 
@@ -229,7 +232,12 @@ namespace libtorrent {
 
                 int read(char* read_buf, int size, int piece, int offset) {
                         if (!is_initialized) return 0;
+                        if (piece < 0 || piece >= piece_count || read_buf == 0 || size <= 0) return 0;
                         is_reading = true;
+                        // Hold the buffer lock across the copy. trim() runs on
+                        // another disk thread and would otherwise free the piece
+                        // under this memcpy (bi == -1, SIGSEGV).
+                        boost::unique_lock<boost::recursive_mutex> copy_lock(m_mutex);
 
                         if (is_logging) {
                                 printf("Read start: %d, off: %d, size: %d \n", piece, offset, size);
@@ -250,28 +258,40 @@ namespace libtorrent {
                                 return -1;
                         };
 
-                        int available = buffers[pieces[piece].bi].buffer.size() - offset;
-                        if (available <= 0) return 0;
+                        int bi = pieces[piece].bi;
+                        if (bi < 0 || bi >= int(buffers.size())) {
+                                restore_piece(piece);
+                                return -1;
+                        }
+                        int available = int(buffers[bi].buffer.size()) - offset;
+                        // 0 is a clean EOF for the HTTP reader. The piece is not
+                        // finished; ask the caller to wait instead of ending playback.
+                        if (available <= 0) {
+                                restore_piece(piece);
+                                return -1;
+                        }
                         if (available > size) available = size;
 
                         if (is_logging) {
                                 printf("       pre: %d, off: %d, size: %d, available: %d, sizeof: %d \n", piece, offset, size, available, int(sizeof(read_buf)));
                         };
-                        memcpy(read_buf, &buffers[pieces[piece].bi].buffer[offset], available);
+                        memcpy(read_buf, &buffers[bi].buffer[offset], available);
 
                         if (pieces[piece].is_completed && offset+available >= pieces[piece].size) {
                                 pieces[piece].is_read = true;
                         };
 
-                        buffers[pieces[piece].bi].accessed = now();
+                        buffers[bi].accessed = now();
 
-                        return size;
+                        return available;
                 };
 
                 int readv(libtorrent::file::iovec_t const* bufs, int num_bufs
                         , int piece, int offset, int flags, libtorrent::storage_error& ec)
                 {
                         if (!is_initialized) return 0;
+                        if (piece < 0 || piece >= piece_count) return 0;
+                        boost::unique_lock<boost::recursive_mutex> copy_lock(m_mutex);
 
                         if (is_logging) {
                                 std::cerr << "INFO readv in  p: " << piece << ", off: " << offset << std::endl;
@@ -283,6 +303,7 @@ namespace libtorrent {
                                 };
                                 return 0;
                         };
+                        if (pieces[piece].bi < 0 || pieces[piece].bi >= int(buffers.size())) return 0;
 
                         int file_offset = offset;
                         int n = 0; 
@@ -323,6 +344,8 @@ namespace libtorrent {
                         };
 
                         if (!is_initialized) return 0;
+                        if (piece < 0 || piece >= piece_count) return 0;
+                        boost::unique_lock<boost::recursive_mutex> copy_lock(m_mutex);
 
                         if (!get_write_buffer(&pieces[piece])) {
                                 if (is_logging) {
@@ -330,6 +353,7 @@ namespace libtorrent {
                                 };
                                 return 0;
                         };
+                        if (pieces[piece].bi < 0 || pieces[piece].bi >= int(buffers.size())) return 0;
 
                         int size = bufs_size(bufs, num_bufs); 
 
@@ -397,7 +421,6 @@ namespace libtorrent {
 
                 void set_torrent_handle(libtorrent::torrent_handle* h) {
                         m_handle = h;
-                        t = m_handle->native_handle().get();
                 }
 
                 void set_file_priority(std::vector<boost::uint8_t>& prio, libtorrent::storage_error& ec) 
@@ -442,11 +465,11 @@ namespace libtorrent {
                         } else if (!is_write) {
                                 // Trying to lock and get to make sure we are not affected 
                                 // by write/read at the same time.
-                                boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                                boost::unique_lock<boost::recursive_mutex> scoped_lock(m_mutex);
                                 return p->is_buffered();
                         }
 
-                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                        boost::unique_lock<boost::recursive_mutex> scoped_lock(m_mutex);
 
                         // Once again checking in case we had multiple writes in parallel
                         if (p->is_buffered()) return true;
@@ -494,7 +517,7 @@ namespace libtorrent {
                                 return;
                         };
 
-                        boost::unique_lock<boost::mutex> scoped_lock(m_mutex);
+                        boost::unique_lock<boost::recursive_mutex> scoped_lock(m_mutex);
 
                         while (buffer_used >= buffer_limit) {
                                 if (is_logging) {
@@ -569,19 +592,33 @@ namespace libtorrent {
                         }
                 }
                 
-                void restore_piece(int pi) {
-                        if (!m_handle || !t) return;
+                // piece_picker is only safe on the network thread. read/write run
+                // on the disk thread; calling picker() there races peer connections
+                // and is the SIGSEGV (process exit -11) that cuts the stream.
+                static void drop_piece_on_network_thread(boost::shared_ptr<torrent> tor, int pi) {
+                        if (!tor || tor->is_aborted() || !tor->valid_metadata()) return;
+                        if (pi < 0 || pi >= tor->torrent_file().num_pieces()) return;
 
-                        // libtorrent::torrent* t = m_handle->native_handle().get();
-                        // if (!t) return;
+                        tor->reset_piece_deadline(pi);
+                        if (!tor->has_picker()) return;
+                        tor->picker().set_piece_priority(pi, 0);
+                        tor->picker().we_dont_have(pi);
+                }
+
+                void restore_piece(int pi) {
+                        if (!m_handle) return;
+
+                        // native_handle() is a shared_ptr. Keep it until the
+                        // session thread runs; a raw pointer from .get() does not.
+                        boost::shared_ptr<torrent> tor = m_handle->native_handle();
+                        if (!tor) return;
 
                         if (is_logging) {
                                 std::cerr << "INFO Restoring piece: " << pi << std::endl;
                         };
-                        // t->picker().reset_piece(pi);
-                        t->reset_piece_deadline(pi);
-                        t->picker().set_piece_priority(pi, 0);
-                        t->picker().we_dont_have(pi);
+
+                        tor->session().get_io_service().post(boost::bind(
+                                &memory_storage::drop_piece_on_network_thread, tor, pi));
                 }
 
                 void enable_logging() {
