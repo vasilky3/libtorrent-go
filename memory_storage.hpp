@@ -53,12 +53,16 @@ namespace libtorrent {
                 int bi;
                 bool is_completed;
                 bool is_read;
+                // Bumped on every eviction. A posted picker update carries the
+                // value from the eviction that queued it.
+                unsigned evict_gen;
 
                 memory_piece(int i, int length) : index(i), length(length) {
                         size = 0;
                         bi = -1;
                         is_completed = false;
                         is_read = false;
+                        evict_gen = 0;
                 };
 
                 bool is_buffered() {
@@ -70,6 +74,7 @@ namespace libtorrent {
                         is_completed = false;
                         is_read = false;
                         size = 0;
+                        evict_gen++;
 
                         // if (is_logging) {
                         //         std::cerr << "INFO Freeing piece " << index << std::endl;
@@ -233,11 +238,12 @@ namespace libtorrent {
                 int read(char* read_buf, int size, int piece, int offset) {
                         if (!is_initialized) return 0;
                         if (piece < 0 || piece >= piece_count || read_buf == 0 || size <= 0) return 0;
-                        is_reading = true;
                         // Hold the buffer lock across the copy. trim() runs on
                         // another disk thread and would otherwise free the piece
                         // under this memcpy (bi == -1, SIGSEGV).
+                        // is_reading is read by get_buffer under this same mutex.
                         boost::unique_lock<boost::recursive_mutex> copy_lock(m_mutex);
+                        is_reading = true;
 
                         if (is_logging) {
                                 printf("Read start: %d, off: %d, size: %d \n", piece, offset, size);
@@ -247,27 +253,25 @@ namespace libtorrent {
                                 if (is_logging) {
                                         std::cerr << "INFO nobuffer: " << piece << ", off: " << offset << std::endl;
                                 };
-                                restore_piece(piece);
+                                // Not an eviction. Clearing the picker here drops the
+                                // blocks the reader is waiting for.
                                 return -1;
                         };
                         if (pieces[piece].size < pieces[piece].length) {
                                 if (is_logging) {
                                         std::cerr << "INFO less: " << piece << ", off: " << offset << ", size: " << pieces[piece].size << ", length: " << pieces[piece].length << std::endl;
                                 };
-                                restore_piece(piece);
                                 return -1;
                         };
 
                         int bi = pieces[piece].bi;
                         if (bi < 0 || bi >= int(buffers.size())) {
-                                restore_piece(piece);
                                 return -1;
                         }
                         int available = int(buffers[bi].buffer.size()) - offset;
                         // 0 is a clean EOF for the HTTP reader. The piece is not
                         // finished; ask the caller to wait instead of ending playback.
                         if (available <= 0) {
-                                restore_piece(piece);
                                 return -1;
                         }
                         if (available > size) available = size;
@@ -595,9 +599,18 @@ namespace libtorrent {
                 // piece_picker is only safe on the network thread. read/write run
                 // on the disk thread; calling picker() there races peer connections
                 // and is the SIGSEGV (process exit -11) that cuts the stream.
-                static void drop_piece_on_network_thread(boost::shared_ptr<torrent> tor, int pi) {
+                void drop_piece_on_network_thread(boost::shared_ptr<torrent> tor, int pi, unsigned evict_gen) {
                         if (!tor || tor->is_aborted() || !tor->valid_metadata()) return;
                         if (pi < 0 || pi >= tor->torrent_file().num_pieces()) return;
+
+                        // The post can run after this piece was stored again, or
+                        // after a newer eviction. Either way this generation no
+                        // longer owns the have-bit.
+                        {
+                                boost::unique_lock<boost::recursive_mutex> lock(m_mutex);
+                                if (pi < 0 || pi >= piece_count) return;
+                                if (pieces[pi].is_buffered() || pieces[pi].evict_gen != evict_gen) return;
+                        }
 
                         tor->reset_piece_deadline(pi);
                         if (!tor->has_picker()) return;
@@ -617,8 +630,13 @@ namespace libtorrent {
                                 std::cerr << "INFO Restoring piece: " << pi << std::endl;
                         };
 
+                        unsigned evict_gen = 0;
+                        if (pi >= 0 && pi < piece_count) {
+                                evict_gen = pieces[pi].evict_gen;
+                        }
+
                         tor->session().get_io_service().post(boost::bind(
-                                &memory_storage::drop_piece_on_network_thread, tor, pi));
+                                &memory_storage::drop_piece_on_network_thread, this, tor, pi, evict_gen));
                 }
 
                 void enable_logging() {
