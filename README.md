@@ -63,7 +63,7 @@ See the `Makefile` for exact versions and checksums:
 + BOOST_VERSION = 1.72.0
 + OPENSSL_VERSION = 1.1.1w
 + SWIG_VERSION = 4.6.0
-+ GOLANG_VERSION = 1.27.3
++ GOLANG_VERSION = 1.27.4
 + LIBTORRENT_VERSION = RC_1_1 (760f94862ef6b76a13bba0a68d55ca6507aef7c2)
 
 
